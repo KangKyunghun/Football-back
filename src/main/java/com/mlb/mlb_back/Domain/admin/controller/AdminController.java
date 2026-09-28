@@ -3,6 +3,7 @@ package com.mlb.mlb_back.Domain.admin.controller;
 import com.mlb.mlb_back.Global.config.DataInitializer;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
@@ -25,17 +26,17 @@ public class AdminController {
      *
      * POST /api/admin/backfill/game-positions?season=2024
      */
-    @PostMapping("/backfill/game-positions")
-    public ResponseEntity<Map<String, Object>> backfillGamePositions(
-            @RequestParam int season) {
+    // AdminController
+    @PostMapping("/admin/backfill/positions/{season}")
+    public ResponseEntity<String> backfillPositions(@PathVariable int season) {
+        dataInitializer.backfillGamePositionsForSeason(season); // @Async라 바로 반환됨
+        return ResponseEntity.ok("gamePosition 배치 백필 시작");
+    }
 
-        dataInitializer.backfillGamePositionsForSeason(season);
-
-        return ResponseEntity.accepted().body(Map.of(
-                "season", season,
-                "status", "STARTED",
-                "message", season + " 시즌 gamePosition 백필을 백그라운드에서 시작했습니다. "
-                        + "진행 상황은 서버 로그를 확인하세요."
-        ));
+    @PostMapping("/admin/backfill/decisions/{season}")
+    @Transactional
+    public ResponseEntity<String> backfillDecisions(@PathVariable int season) {
+        dataInitializer.backfillDecisions(season);
+        return ResponseEntity.ok("decisions 배치 백필 완료");
     }
 }

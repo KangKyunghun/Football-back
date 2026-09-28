@@ -2,6 +2,8 @@ package com.mlb.mlb_back.Domain.stat.controller;
 
 import com.mlb.mlb_back.Domain.stat.dto.*;
 import com.mlb.mlb_back.Domain.stat.service.StatService;
+import com.mlb.mlb_back.Global.config.DataInitializer;
+
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -161,7 +163,7 @@ public class StatController {
         return ResponseEntity.ok(statService.getSituationStatBySitCode(playerId, season, sitCode, gameType));
     }
 
-    // ── 타자 vs 투수 ───────────────────────────────────────────
+    // ── 타자 vs 투수 (개인) ───────────────────────────────────
 
     // GET /api/players/{batterId}/vs-pitcher?season=2024&gameType=R
     @GetMapping("/players/{batterId}/vs-pitcher")
@@ -190,4 +192,38 @@ public class StatController {
             @RequestParam(defaultValue = "R") String gameType) {
         return ResponseEntity.ok(statService.getBatterVsPitcherDetail(batterId, pitcherId, season, gameType));
     }
+
+    // ── 타자 vs 팀 / 투수 vs 팀 (팀 단위 집계) ───────────────────
+
+    // GET /api/players/{batterId}/vs-team?season=2024&gameType=R
+    // 이 타자가 상대 팀별(투수진 전체 합산)로 어땠는지
+    @GetMapping("/players/{batterId}/vs-team")
+    public ResponseEntity<List<BatterVsTeamResponse>> getBatterVsTeam(
+            @PathVariable Long batterId,
+            @RequestParam Integer season,
+            @RequestParam(defaultValue = "R") String gameType) {
+        return ResponseEntity.ok(statService.getBatterVsTeam(batterId, season, gameType));
+    }
+
+    // GET /api/players/{pitcherId}/vs-batting-team?season=2024&gameType=R
+    // 이 투수가 상대 팀별(타자진 전체 합산)로 어땠는지
+    @GetMapping("/players/{pitcherId}/vs-batting-team")
+    public ResponseEntity<List<BatterVsTeamResponse>> getPitcherVsTeam(
+            @PathVariable Long pitcherId,
+            @RequestParam Integer season,
+            @RequestParam(defaultValue = "R") String gameType) {
+        return ResponseEntity.ok(statService.getPitcherVsTeam(pitcherId, season, gameType));
+    }
+
+    // ── 투구 존 / 구종 / RPM ───────────────────────────────────
+
+    // GET /api/players/{pitcherId}/pitch-mix?season=2024&gameType=R
+    @GetMapping("/players/{pitcherId}/pitch-mix")
+    public ResponseEntity<PitchMixResponse> getPitchMix(
+            @PathVariable Long pitcherId,
+            @RequestParam Integer season,
+            @RequestParam(defaultValue = "R") String gameType) {
+        return ResponseEntity.ok(statService.getPitchMix(pitcherId, season, gameType));
+    }
+
 }

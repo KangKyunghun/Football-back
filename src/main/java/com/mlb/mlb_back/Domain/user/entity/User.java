@@ -27,4 +27,12 @@ public class User extends BaseEntity {
 
     @Column(length = 20)
     private String role = "USER"; // USER, ADMIN
+
+    public void updateNickname(String nickname) {
+        this.nickname = nickname;
+    }
+
+    public void updatePassword(String encodedPassword) {
+        this.password = encodedPassword;
+    }
 }

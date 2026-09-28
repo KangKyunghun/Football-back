@@ -6,6 +6,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.util.List;
+import java.util.Optional;
 
 public interface BoxScoreRepository extends JpaRepository<BoxScore, Long> {
 
@@ -72,4 +73,58 @@ public interface BoxScoreRepository extends JpaRepository<BoxScore, Long> {
 
     @Query("SELECT bs FROM BoxScore bs WHERE bs.game.season = :season AND bs.game.gameType = 'F' ORDER BY bs.game.gameDate")
     List<BoxScore> findBySeasonWorldSeries(@Param("season") Integer season);
+
+    // ── 승/패/홀드/세이브 백필용 ────────────────────────────────
+
+    /** 경기 내 특정 선수의 PITCHER 행 단건 조회 */
+    @Query("""
+        SELECT bs FROM BoxScore bs
+        WHERE bs.game.id = :gameId
+          AND bs.player.id = :playerId
+          AND bs.playerType = 'PITCHER'
+    """)
+    Optional<BoxScore> findPitcherRow(
+            @Param("gameId") Long gameId,
+            @Param("playerId") Long playerId);
+
+    /** 시즌 전체 PITCHER 행 중 isWin/isLoss/isHold/isSave가 아직 false인 경기 목록 (중복 제거) */
+    @Query("""
+    SELECT DISTINCT g.id FROM Game g
+    WHERE g.season = :season
+    AND g.status IN ('Final', 'Completed Early')
+    AND g.id NOT IN (
+        SELECT bs.game.id FROM BoxScore bs
+        WHERE bs.playerType = 'PITCHER' AND bs.isWin = true
+    )
+    OR g.id NOT IN (
+        SELECT bs.game.id FROM BoxScore bs
+        WHERE bs.playerType = 'PITCHER' AND bs.isLoss = true
+    )
+    """)
+    List<Long> findGameIdsWithUnfilledDecisions(@Param("season") int season);
+
+    @Query("""
+    SELECT DISTINCT b.game.id FROM BoxScore b
+    WHERE b.game.season = :season AND b.gamePosition IS NULL
+    """)
+    List<Long> findGameIdsWithNullGamePosition(@Param("season") int season);
+
+    /** BATTER 행은 있는데 PITCHER 행이 없는 투타겸업 선수 (gameId, playerId) 목록 */
+    @Query("""
+        SELECT DISTINCT bs.game.id, bs.player.id FROM BoxScore bs
+        WHERE bs.game.season = :season
+        AND bs.playerType = 'BATTER'
+        AND NOT EXISTS (
+            SELECT 1 FROM BoxScore bs2
+            WHERE bs2.game.id = bs.game.id
+                AND bs2.player.id = bs.player.id
+                AND bs2.playerType = 'PITCHER'
+        )
+        AND bs.player.id IN (
+            SELECT DISTINCT p.id FROM Player p
+            WHERE p.pitchHand IS NOT NULL
+                AND p.pitchHand != ''
+        )
+    """)
+    List<Object[]> findTwoWayPlayersMissingPitcher(@Param("season") int season);
 }

@@ -35,6 +35,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
+import org.springframework.context.ApplicationContext;
 import org.springframework.web.reactive.function.client.ExchangeStrategies;
 import org.springframework.web.reactive.function.client.WebClient;
 
@@ -52,7 +53,16 @@ import java.util.Objects;
 @Component
 @RequiredArgsConstructor
 public class DataInitializer implements ApplicationRunner {
-
+ 
+    private final ApplicationContext applicationContext;
+ 
+    // @Transactional(REQUIRES_NEW)는 프록시 기반이라 같은 클래스 안에서
+    // this.backfillDecisions(...) 로 직접 호출하면 무시됨(self-invocation) →
+    // 반드시 프록시를 거쳐 호출하도록 self-proxy를 통해 접근
+    private DataInitializer self() {
+        return applicationContext.getBean(DataInitializer.class);
+    }
+ 
     private final TeamRepository teamRepository;
     private final PlayerRepository playerRepository;
     private final GameRepository gameRepository;
@@ -80,6 +90,18 @@ public class DataInitializer implements ApplicationRunner {
         )
         .build();
 
+    // v1.1 feed/live 등 baseUrl(/api/v1) 밖의 절대 URL 호출용 (decisions 정보 조회)
+    private final WebClient absoluteWebClient = WebClient.builder()
+        .exchangeStrategies(
+                ExchangeStrategies.builder()
+                        .codecs(configurer ->
+                                configurer.defaultCodecs()
+                                        .maxInMemorySize(16 * 1024 * 1024)
+                        )
+                        .build()
+        )
+        .build();
+
     private static final int CURRENT_SEASON = 2026;
     
     private static final List<String> ACTIVE_GAME_TYPES = List.of("R"); // 포스트시즌 시작하면 여기에 "W","D","L","F" 추가
@@ -90,35 +112,55 @@ public class DataInitializer implements ApplicationRunner {
         initTeams();
         initPlayers();
         log.info("===== 팀/선수 초기화 완료 — 경기/순위/스탯 동기화는 스케줄러가 담당 =====");
+        // self().backfillDecisions(CURRENT_SEASON);
+        // log.info("투수 승/패/홀드/세이브 기록 백필 완료");
+        // self().backfillTwoWayPlayerPitching(CURRENT_SEASON);
+        // log.info("투타 겸업 선수 투구 기록 백필 완료");
+        // backfillMissingGamePositions(CURRENT_SEASON);
+        // log.info("BoxScore gamePosition null 백필 완료");
     }
 
     // ── 스케줄러 1: 5분 간격 — 경기 상태/스코어 + 종료된 경기의 상세 데이터
     public void syncGamesAndLiveData() {
-        initGames(CURRENT_SEASON);
-        initLineScores(CURRENT_SEASON);
-        initBoxScores(CURRENT_SEASON);
-        initPitchData(CURRENT_SEASON);
-        initSprayData(CURRENT_SEASON);
+       initGames(CURRENT_SEASON);
+       initLineScores(CURRENT_SEASON);
+       initBoxScores(CURRENT_SEASON);
+       initPitchData(CURRENT_SEASON);
+       initSprayData(CURRENT_SEASON);
+
+        // initBoxScores() 수집 시점엔 MLB 쪽 decision(승/패/세이브)이 아직
+        // 확정 안 됐을 수 있어 false로 저장된 채 남을 수 있음 → 매 주기 미확정 건만 재조회/보정
+        // self().backfillDecisions(CURRENT_SEASON);
+        // self().backfillTwoWayPlayerPitching(CURRENT_SEASON);
+        // backfillMissingGamePositions(CURRENT_SEASON);
+    }
+
+    private void backfillMissingGamePositions(int season) {
+    // null인 행이 있는 gameId만 추려서 처리 (API 부담 최소화)
+    List<Long> gameIds = boxScoreRepository.findGameIdsWithNullGamePosition(season);
+    for (Long gameId : gameIds) {
+        self().backfillGamePositionsIfNeeded(gameId);
+        }
     }
 
     // ── 스케줄러 2: 30분 간격 — 순위 + 타자/투수 시즌 스탯
     @Transactional
     public void syncStandingsAndSeasonStats() {
-        initStandings(CURRENT_SEASON);
-        for (String gameType : ACTIVE_GAME_TYPES) {
-            initBatterStats(CURRENT_SEASON, gameType);
-            initPitcherStats(CURRENT_SEASON, gameType);
+       initStandings(CURRENT_SEASON);
+       for (String gameType : ACTIVE_GAME_TYPES) {
+           initBatterStats(CURRENT_SEASON, gameType);
+           initPitcherStats(CURRENT_SEASON, gameType);
         }
     }
 
     // ── 스케줄러 3: 6시간 간격 - 새부 스탯
     @Transactional
     public void syncDeepPlayerStats() {
-        for (String gameType : ACTIVE_GAME_TYPES) {
-            initHotColdZones(CURRENT_SEASON, gameType);
-            initBatterSituationStats(CURRENT_SEASON, gameType);
-            initBatterSplitStats(CURRENT_SEASON, gameType);
-            initBatterVsPitcher(CURRENT_SEASON, gameType);
+       for (String gameType : ACTIVE_GAME_TYPES) {
+           initHotColdZones(CURRENT_SEASON, gameType);
+           initBatterSituationStats(CURRENT_SEASON, gameType);
+           initBatterSplitStats(CURRENT_SEASON, gameType);
+           initBatterVsPitcher(CURRENT_SEASON, gameType);
         }
         initPlayerMonthlyStats(CURRENT_SEASON);
     }
@@ -1233,44 +1275,38 @@ private void initGames(int season) {
                                     : "";
 
                             // 타자 기록
-                            Map<String, Object> batting =
-                                    (Map<String, Object>) stats.get("batting");
+                            Map<String, Object> batting = (Map<String, Object>) stats.get("batting");
 
                             if (batting != null && !batting.isEmpty()) {
-
                                 Integer battingOrder = null;
-
                                 if (playerData.get("battingOrder") != null) {
-
-                                    String orderStr =
-                                            playerData.get("battingOrder").toString();
-
-                                    battingOrder =
-                                            parseIntSafe(orderStr.substring(0, 1));
+                                    String orderStr = playerData.get("battingOrder").toString();
+                                    battingOrder = parseIntSafe(orderStr.substring(0, 1));
                                 }
 
-                                if (boxScoreRepository.existsByGameIdAndPlayerIdAndPlayerType(
-                                        game.getId(), player.getId(), "BATTER")) continue;
+                                // ★ continue → if로 변경
+                                if (!boxScoreRepository.existsByGameIdAndPlayerIdAndPlayerType(
+                                        game.getId(), player.getId(), "BATTER")) {
 
-                                BoxScore boxScore = BoxScore.builder()
-                                        .game(game)
-                                        .player(player)
-                                        .team(team)
-                                        .playerType("BATTER")
-                                        .atBats(parseIntSafe(batting.get("atBats")))
-                                        .hits(parseIntSafe(batting.get("hits")))
-                                        .homeRuns(parseIntSafe(batting.get("homeRuns")))
-                                        .rbi(parseIntSafe(batting.get("rbi")))
-                                        .runs(parseIntSafe(batting.get("runs")))
-                                        .walks(parseIntSafe(batting.get("baseOnBalls")))
-                                        .strikeOuts(parseIntSafe(batting.get("strikeOuts")))
-                                        .battingOrder(battingOrder)
-                                        .gamePosition(gamePosition.isEmpty() ? null : gamePosition)
-                                        .build();
+                                    BoxScore boxScore = BoxScore.builder()
+                                            .game(game)
+                                            .player(player)
+                                            .team(team)
+                                            .playerType("BATTER")
+                                            .atBats(parseIntSafe(batting.get("atBats")))
+                                            .hits(parseIntSafe(batting.get("hits")))
+                                            .homeRuns(parseIntSafe(batting.get("homeRuns")))
+                                            .rbi(parseIntSafe(batting.get("rbi")))
+                                            .runs(parseIntSafe(batting.get("runs")))
+                                            .walks(parseIntSafe(batting.get("baseOnBalls")))
+                                            .strikeOuts(parseIntSafe(batting.get("strikeOuts")))
+                                            .battingOrder(battingOrder)
+                                            .gamePosition(gamePosition.isEmpty() ? null : gamePosition)
+                                            .build();
 
-                                boxScoreRepository.save(boxScore);
-
-                                saved++;
+                                    boxScoreRepository.save(boxScore);
+                                    saved++;
+                                }
                             }
 
                             // 투수 기록
@@ -1286,34 +1322,66 @@ private void initGames(int season) {
                                             pitching.get("inningsPitched"));
                                 }
 
-                                if (boxScoreRepository.existsByGameIdAndPlayerIdAndPlayerType(
-                                        game.getId(), player.getId(), "PITCHER")) continue;
+                                // ★ continue → if로 변경
+                                if (!boxScoreRepository.existsByGameIdAndPlayerIdAndPlayerType(
+                                        game.getId(), player.getId(), "PITCHER")) {
 
-                                int appearanceOrder = pitcherOrder.indexOf(playerId);
-                                if (appearanceOrder == -1) appearanceOrder = 99; // 배열에 없으면 맨 뒤로
+                                    int appearanceOrder = pitcherOrder.indexOf(playerId);
+                                    if (appearanceOrder == -1) appearanceOrder = 99;
 
-                                BoxScore boxScore = BoxScore.builder()
-                                        .game(game)
-                                        .player(player)
-                                        .team(team)
-                                        .playerType("PITCHER")
-                                        .appearanceOrder(appearanceOrder)
-                                        .inningsPitched(ip)
-                                        .earnedRuns(parseIntSafe(pitching.get("earnedRuns")))
-                                        .hitsAllowed(parseIntSafe(pitching.get("hits")))
-                                        .walksAllowed(parseIntSafe(pitching.get("baseOnBalls")))
-                                        .strikeOutsPitched(parseIntSafe(pitching.get("strikeOuts")))
-                                        .pitchCount(parseIntSafe(pitching.get("pitchesThrown")))
-                                        .isWin(false)
-                                        .isLoss(false)
-                                        .isHold(false)
-                                        .isSave(false)
-                                        .gamePosition(gamePosition.isEmpty() ? "P" : gamePosition)
-                                        .build();
+                                    boolean isHold = parseIntSafe(pitching.get("holds")) >= 1;
 
-                                boxScoreRepository.save(boxScore);
+                                    Long winPitcherId  = null;
+                                    Long lossPitcherId = null;
+                                    Long savePitcherId = null;
 
-                                saved++;
+                                    try {
+                                        Map<String, Object> liveResp = fetchJsonAbsolute(
+                                                "https://statsapi.mlb.com/api/v1.1/game/" + game.getId() + "/feed/live");
+
+                                        if (liveResp != null) {
+                                            Map<String, Object> liveData = (Map<String, Object>) liveResp.get("liveData");
+                                            if (liveData != null) {
+                                                Map<String, Object> decisions = (Map<String, Object>) liveData.get("decisions");
+                                                if (decisions != null) {
+                                                    Map<String, Object> winner = (Map<String, Object>) decisions.get("winner");
+                                                    Map<String, Object> loser  = (Map<String, Object>) decisions.get("loser");
+                                                    Map<String, Object> save   = (Map<String, Object>) decisions.get("save");
+                                                    if (winner != null && winner.get("id") != null)
+                                                        winPitcherId  = Long.valueOf(winner.get("id").toString());
+                                                    if (loser  != null && loser.get("id")  != null)
+                                                        lossPitcherId = Long.valueOf(loser.get("id").toString());
+                                                    if (save   != null && save.get("id")   != null)
+                                                        savePitcherId = Long.valueOf(save.get("id").toString());
+                                                }
+                                            }
+                                        }
+                                    } catch (Exception e) {
+                                        log.warn("경기 {} decisions 조회 실패: {}", game.getId(), e.getMessage());
+                                    }
+
+                                    BoxScore boxScore = BoxScore.builder()
+                                            .game(game)
+                                            .player(player)
+                                            .team(team)
+                                            .playerType("PITCHER")
+                                            .appearanceOrder(appearanceOrder)
+                                            .inningsPitched(ip)
+                                            .earnedRuns(parseIntSafe(pitching.get("earnedRuns")))
+                                            .hitsAllowed(parseIntSafe(pitching.get("hits")))
+                                            .walksAllowed(parseIntSafe(pitching.get("baseOnBalls")))
+                                            .strikeOutsPitched(parseIntSafe(pitching.get("strikeOuts")))
+                                            .pitchCount(parseIntSafe(pitching.get("pitchesThrown")))
+                                            .isWin(winPitcherId  != null && winPitcherId.equals(playerId))
+                                            .isLoss(lossPitcherId != null && lossPitcherId.equals(playerId))
+                                            .isHold(isHold)
+                                            .isSave(savePitcherId != null && savePitcherId.equals(playerId))
+                                            .gamePosition(gamePosition.isEmpty() ? "P" : gamePosition)
+                                            .build();
+
+                                    boxScoreRepository.save(boxScore);
+                                    saved++;
+                                }
                             }
 
                         } catch (Exception e) {
@@ -2210,6 +2278,293 @@ private void initGames(int season) {
                     .block();
         } catch (Exception e) {
             log.warn("[API 스킵] {} → {}", uri, e.getMessage());
+            return null;
+        }
+    }
+
+    // ======================================================
+    // 기존 BoxScore의 isWin/isLoss/isHold/isSave 백필
+    // (이미 false로 저장된 데이터를 재수집 없이 업데이트)
+    // ======================================================
+    @SuppressWarnings("unchecked")
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void backfillDecisions(int season) {
+        log.info("{} 시즌 isWin/isLoss/isHold/isSave 백필 시작...", season);
+ 
+        List<Long> gameIds = boxScoreRepository.findGameIdsWithUnfilledDecisions(season);
+        log.info("백필 대상 경기: {}건", gameIds.size());
+ 
+        int processed = 0;
+ 
+        for (Long gameId : gameIds) {
+            try {
+                Long winPitcherId  = null;
+                Long lossPitcherId = null;
+                Long savePitcherId = null;
+ 
+                Map<String, Object> liveResp = fetchJsonAbsolute(
+                        "https://statsapi.mlb.com/api/v1.1/game/" + gameId + "/feed/live");
+ 
+                if (liveResp == null) {
+                    log.warn("[decisions 진단] 경기 {} → feed/live 응답이 null (API 호출 실패)", gameId);
+                } else {
+                    Map<String, Object> liveData = (Map<String, Object>) liveResp.get("liveData");
+                    if (liveData == null) {
+                        log.warn("[decisions 진단] 경기 {} → liveData 없음. 최상위 키: {}",
+                                gameId, liveResp.keySet());
+                    } else {
+                        Map<String, Object> decisions = (Map<String, Object>) liveData.get("decisions");
+                        if (decisions == null) {
+                            log.warn("[decisions 진단] 경기 {} → liveData.decisions 없음. liveData 키: {}",
+                                    gameId, liveData.keySet());
+                        } else {
+                            Map<String, Object> winner = (Map<String, Object>) decisions.get("winner");
+                            Map<String, Object> loser  = (Map<String, Object>) decisions.get("loser");
+                            Map<String, Object> save   = (Map<String, Object>) decisions.get("save");
+ 
+                            if (winner != null && winner.get("id") != null)
+                                winPitcherId  = Long.valueOf(winner.get("id").toString());
+                            if (loser  != null && loser.get("id")  != null)
+                                lossPitcherId = Long.valueOf(loser.get("id").toString());
+                            if (save   != null && save.get("id")   != null)
+                                savePitcherId = Long.valueOf(save.get("id").toString());
+ 
+                            if (winPitcherId == null && lossPitcherId == null) {
+                                log.warn("[decisions 진단] 경기 {} → decisions는 왔지만 winner/loser id 없음. raw: {}",
+                                        gameId, decisions);
+                            }
+                        }
+                    }
+                }
+ 
+                // boxscore — 홀드 투수 ID 목록 (holds >= 1)
+                java.util.Set<Long> holdPitcherIds = new java.util.HashSet<>();
+                Map<String, Object> boxResp = fetchJson("/game/" + gameId + "/boxscore");
+                if (boxResp != null) {
+                    Map<String, Object> teams = (Map<String, Object>) boxResp.get("teams");
+                    if (teams != null) {
+                        for (String side : List.of("home", "away")) {
+                            Map<String, Object> teamData = (Map<String, Object>) teams.get(side);
+                            if (teamData == null) continue;
+                            Map<String, Object> players = (Map<String, Object>) teamData.get("players");
+                            if (players == null) continue;
+                            for (Map.Entry<String, Object> entry : players.entrySet()) {
+                                try {
+                                    Map<String, Object> pd = (Map<String, Object>) entry.getValue();
+                                    Map<String, Object> stats = (Map<String, Object>) pd.get("stats");
+                                    if (stats == null) continue;
+                                    Map<String, Object> pitching = (Map<String, Object>) stats.get("pitching");
+                                    if (pitching == null || pitching.isEmpty()) continue;
+                                    if (parseIntSafe(pitching.get("holds")) >= 1) {
+                                        Map<String, Object> person = (Map<String, Object>) pd.get("person");
+                                        if (person != null && person.get("id") != null) {
+                                            holdPitcherIds.add(Long.valueOf(person.get("id").toString()));
+                                        }
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                }
+ 
+                // 기존 PITCHER 행 업데이트
+                List<BoxScore> pitcherRows = boxScoreRepository.findByGameId(gameId)
+                        .stream()
+                        .filter(bs -> "PITCHER".equals(bs.getPlayerType()))
+                        .toList();
+ 
+                final Long winPitcherIdFinal = winPitcherId; // ★ 람다용 effectively-final 변수
+                if (winPitcherIdFinal != null &&
+                        pitcherRows.stream().noneMatch(bs -> winPitcherIdFinal.equals(bs.getPlayer().getId()))) { // ★
+                    log.warn("[decisions 진단] 경기 {} → winPitcherId={} 가 저장된 PITCHER 행({})에 없음 — ID 매칭 실패",
+                            gameId, winPitcherIdFinal,
+                            pitcherRows.stream().map(bs -> bs.getPlayer().getId()).toList());
+                }
+ 
+                for (BoxScore bs : pitcherRows) {
+                    Long pid = bs.getPlayer().getId();
+                    bs.updateDecision(
+                            winPitcherId  != null && winPitcherId.equals(pid),
+                            lossPitcherId != null && lossPitcherId.equals(pid),
+                            holdPitcherIds.contains(pid),
+                            savePitcherId != null && savePitcherId.equals(pid)
+                    );
+                    boxScoreRepository.save(bs);
+                }
+ 
+                processed++;
+                if (processed % 100 == 0) {
+                    log.info("{} 시즌 decisions 백필 진행 중... {}/{}", season, processed, gameIds.size());
+                }
+ 
+                Thread.sleep(80);
+ 
+            } catch (Exception e) {
+                log.warn("{} 시즌 경기 {} decisions 백필 실패: {}", season, gameId, e.getMessage());
+            }
+        }
+ 
+        log.info("{} 시즌 decisions 백필 완료: {}건 처리", season, processed);
+    }
+
+    // ======================================================
+    // 투타겸업 선수 PITCHER 행 백필
+    // (BATTER 행은 있는데 PITCHER 행이 누락된 경우)
+    // ======================================================
+    @SuppressWarnings("unchecked")
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void backfillTwoWayPlayerPitching(int season) {
+        log.info("{} 시즌 투타겸업 PITCHER 행 백필 시작...", season);
+
+        List<Object[]> targets = boxScoreRepository.findTwoWayPlayersMissingPitcher(season);
+        log.info("백필 대상: {}건", targets.size());
+
+        if (targets.isEmpty()) {
+            log.info("{} 시즌 투타겸업 백필 대상 없음, 스킵", season);
+            return;
+        }
+
+        int processed = 0;
+
+        for (Object[] row : targets) {
+            Long gameId  = (Long) row[0];
+            Long playerId = (Long) row[1];
+
+            try {
+                Map<String, Object> response = fetchJson("/game/" + gameId + "/boxscore");
+                if (response == null) continue;
+
+                Map<String, Object> teams = (Map<String, Object>) response.get("teams");
+                if (teams == null) continue;
+
+                Game game = gameRepository.findById(gameId).orElse(null);
+                if (game == null) continue;
+
+                Player player = playerRepository.findById(playerId).orElse(null);
+                if (player == null) continue;
+
+                for (String side : List.of("home", "away")) {
+                    Map<String, Object> teamData = (Map<String, Object>) teams.get(side);
+                    if (teamData == null) continue;
+
+                    Map<String, Object> teamInfo = (Map<String, Object>) teamData.get("team");
+                    if (teamInfo == null) continue;
+
+                    Long teamId = Long.valueOf(teamInfo.get("id").toString());
+                    Team team = teamRepository.findById(teamId).orElse(null);
+                    if (team == null) continue;
+
+                    List<Object> pitcherIdsRaw = (List<Object>) teamData.get("pitchers");
+                    List<Long> pitcherOrder = pitcherIdsRaw == null
+                            ? List.of()
+                            : pitcherIdsRaw.stream()
+                                    .map(o -> Long.valueOf(o.toString()))
+                                    .toList();
+
+                    Map<String, Object> players = (Map<String, Object>) teamData.get("players");
+                    if (players == null) continue;
+
+                    Map<String, Object> playerData = (Map<String, Object>) players.get("ID" + playerId);
+                    if (playerData == null) continue;
+
+                    Map<String, Object> stats = (Map<String, Object>) playerData.get("stats");
+                    if (stats == null) continue;
+
+                    Map<String, Object> pitching = (Map<String, Object>) stats.get("pitching");
+                    if (pitching == null || pitching.isEmpty()) continue;
+
+                    // 이미 저장된 경우 스킵
+                    if (boxScoreRepository.existsByGameIdAndPlayerIdAndPlayerType(
+                            gameId, playerId, "PITCHER")) continue;
+
+                    Map<String, Object> gamePositionMap = (Map<String, Object>) playerData.get("position");
+                    String gamePosition = gamePositionMap != null
+                            ? gamePositionMap.getOrDefault("abbreviation", "").toString()
+                            : "";
+
+                    Double ip = parseDoubleSafe(pitching.get("inningsPitched"));
+
+                    int appearanceOrder = pitcherOrder.indexOf(playerId);
+                    if (appearanceOrder == -1) appearanceOrder = 99;
+
+                    boolean isHold = parseIntSafe(pitching.get("holds")) >= 1;
+
+                    Long winPitcherId  = null;
+                    Long lossPitcherId = null;
+                    Long savePitcherId = null;
+
+                    try {
+                        Map<String, Object> liveResp = fetchJsonAbsolute(
+                                "https://statsapi.mlb.com/api/v1.1/game/" + gameId + "/feed/live");
+                        if (liveResp != null) {
+                            Map<String, Object> liveData = (Map<String, Object>) liveResp.get("liveData");
+                            if (liveData != null) {
+                                Map<String, Object> decisions = (Map<String, Object>) liveData.get("decisions");
+                                if (decisions != null) {
+                                    Map<String, Object> winner = (Map<String, Object>) decisions.get("winner");
+                                    Map<String, Object> loser  = (Map<String, Object>) decisions.get("loser");
+                                    Map<String, Object> save   = (Map<String, Object>) decisions.get("save");
+                                    if (winner != null && winner.get("id") != null)
+                                        winPitcherId  = Long.valueOf(winner.get("id").toString());
+                                    if (loser  != null && loser.get("id") != null)
+                                        lossPitcherId = Long.valueOf(loser.get("id").toString());
+                                    if (save   != null && save.get("id") != null)
+                                        savePitcherId = Long.valueOf(save.get("id").toString());
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        log.warn("경기 {} decisions 조회 실패: {}", gameId, e.getMessage());
+                    }
+
+                    BoxScore boxScore = BoxScore.builder()
+                            .game(game)
+                            .player(player)
+                            .team(team)
+                            .playerType("PITCHER")
+                            .appearanceOrder(appearanceOrder)
+                            .inningsPitched(ip)
+                            .earnedRuns(parseIntSafe(pitching.get("earnedRuns")))
+                            .hitsAllowed(parseIntSafe(pitching.get("hits")))
+                            .walksAllowed(parseIntSafe(pitching.get("baseOnBalls")))
+                            .strikeOutsPitched(parseIntSafe(pitching.get("strikeOuts")))
+                            .pitchCount(parseIntSafe(pitching.get("pitchesThrown")))
+                            .isWin(winPitcherId  != null && winPitcherId.equals(playerId))
+                            .isLoss(lossPitcherId != null && lossPitcherId.equals(playerId))
+                            .isHold(isHold)
+                            .isSave(savePitcherId != null && savePitcherId.equals(playerId))
+                            .gamePosition(gamePosition.isEmpty() ? "P" : gamePosition)
+                            .build();
+
+                    boxScoreRepository.save(boxScore);
+                    processed++;
+                    log.info("투타겸업 백필 완료: game={}, player={}", gameId, playerId);
+                }
+
+                Thread.sleep(80);
+
+            } catch (Exception e) {
+                log.warn("투타겸업 백필 실패 game={}, player={}: {}", gameId, playerId, e.getMessage());
+            }
+        }
+
+        log.info("{} 시즌 투타겸업 PITCHER 백필 완료: {}건 처리", season, processed);
+    }
+
+    // v1.1 feed/live 등 baseUrl 밖의 절대 URL 호출용
+    private Map<String, Object> fetchJsonAbsolute(String absoluteUrl) {
+        try {
+            return absoluteWebClient.get()
+                    .uri(absoluteUrl)
+                    .retrieve()
+                    .bodyToMono(Map.class)
+                    .onErrorResume(e -> {
+                        log.warn("[API 스킵] {} → {}", absoluteUrl, e.getMessage());
+                        return reactor.core.publisher.Mono.empty();
+                    })
+                    .block();
+        } catch (Exception e) {
+            log.warn("[API 스킵] {} → {}", absoluteUrl, e.getMessage());
             return null;
         }
     }

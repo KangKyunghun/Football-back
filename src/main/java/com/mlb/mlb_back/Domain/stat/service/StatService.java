@@ -12,6 +12,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalDouble;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 @Service
@@ -26,13 +28,12 @@ public class StatService {
     private final PlayerMonthlyStatRepository playerMonthlyStatRepository;
     private final BatterSituationStatRepository batterSituationStatRepository;
     private final BatterVsPitcherRepository batterVsPitcherRepository;
+    private final PitchDataRepository pitchDataRepository;
     private final StandingRepository standingRepository;
-    
+
 
     // ── 타자 스탯 ─────────────────────────────────────────────
 
-    // 특정 선수 타자 스탯 전체 (시즌별, gameType별)
-    // gameType 없으면 전체, 있으면 필터
     public List<BatterStatResponse> getBatterStats(Long playerId, String gameType) {
         List<BatterStat> stats = (gameType != null)
                 ? batterStatRepository.findByPlayerIdAndGameType(playerId, gameType)
@@ -43,7 +44,6 @@ public class StatService {
                 .collect(Collectors.toList());
     }
 
-    // 특정 선수 특정 시즌 타자 스탯
     public BatterStatResponse getBatterStatBySeason(Long playerId, Integer season, String gameType) {
         return batterStatRepository.findByPlayerIdAndSeasonAndGameType(playerId, season, gameType)
                 .stream()
@@ -53,19 +53,39 @@ public class StatService {
                         "타자 스탯을 찾을 수 없습니다: playerId=" + playerId + ", season=" + season + ", gameType=" + gameType));
     }
 
-    // 시즌 타자 리더보드
     public List<BatterStatResponse> getBatterLeaderboard(Integer season, String gameType, String statType, int limit) {
-        int minAtBats = gameType.equals("R") ? 100 : 10; // 포스트시즌은 최소 타수 기준 완화
+        boolean needsQualifiedPA = List.of("avg", "obp", "slg", "ops").contains(statType);
+        int minAtBats = gameType.equals("R") ? 100 : 10;
+
+        Map<Long, Integer> teamGamesPlayedMap = needsQualifiedPA
+                ? standingRepository.findBySeason(season).stream()
+                        .collect(Collectors.toMap(
+                                s -> s.getTeam().getId(),
+                                s -> (s.getWins() != null ? s.getWins() : 0) + (s.getLosses() != null ? s.getLosses() : 0)
+                        ))
+                : Map.of();
+
         return batterStatRepository.findBySeasonAndGameType(season, gameType)
                 .stream()
-                .filter(s -> s.getAtBats() != null && s.getAtBats() >= minAtBats)
+                .filter(s -> {
+                    if (needsQualifiedPA) {
+                        if (s.getPlateAppearances() == null) return false;
+                        if (!gameType.equals("R")) {
+                            return s.getPlateAppearances() >= 20;
+                        }
+                        Integer teamGamesPlayed = teamGamesPlayedMap.get(s.getTeam().getId());
+                        if (teamGamesPlayed == null || teamGamesPlayed == 0) return false;
+                        int qualifiedPA = (int) Math.round(teamGamesPlayed * 3.1);
+                        return s.getPlateAppearances() >= qualifiedPA;
+                    }
+                    return s.getAtBats() != null && s.getAtBats() >= minAtBats;
+                })
                 .sorted(getBatterLeaderboardComparator(statType))
                 .limit(limit)
                 .map(BatterStatResponse::from)
                 .collect(Collectors.toList());
     }
 
-    // 팀별 타자 스탯
     public List<BatterStatResponse> getBatterStatsByTeam(Long teamId, Integer season, String gameType) {
         return batterStatRepository.findByTeamIdAndSeasonAndGameType(teamId, season, gameType)
                 .stream()
@@ -75,6 +95,7 @@ public class StatService {
 
     private Comparator<BatterStat> getBatterLeaderboardComparator(String statType) {
         return switch (statType) {
+            case "gamesPlayed" -> Comparator.comparing((BatterStat s) -> s.getGamesPlayed() != null ? s.getGamesPlayed() : 0).reversed();
             case "obp" -> Comparator.comparing((BatterStat s) -> s.getObp() != null ? s.getObp() : 0.0).reversed();
             case "slg" -> Comparator.comparing((BatterStat s) -> s.getSlg() != null ? s.getSlg() : 0.0).reversed();
             case "ops" -> Comparator.comparing((BatterStat s) -> s.getOps() != null ? s.getOps() : 0.0).reversed();
@@ -109,7 +130,6 @@ public class StatService {
 
     // ── 투수 스탯 ─────────────────────────────────────────────
 
-    // 특정 선수 투수 스탯 전체 (시즌별, gameType별)
     public List<PitcherStatResponse> getPitcherStats(Long playerId, String gameType) {
         List<PitcherStat> stats = (gameType != null)
                 ? pitcherStatRepository.findByPlayerIdAndGameType(playerId, gameType)
@@ -120,7 +140,6 @@ public class StatService {
                 .collect(Collectors.toList());
     }
 
-    // 특정 선수 특정 시즌 투수 스탯
     public PitcherStatResponse getPitcherStatBySeason(Long playerId, Integer season, String gameType) {
         return pitcherStatRepository.findByPlayerIdAndSeasonAndGameType(playerId, season, gameType)
                 .stream()
@@ -130,9 +149,9 @@ public class StatService {
                         "투수 스탯을 찾을 수 없습니다: playerId=" + playerId + ", season=" + season + ", gameType=" + gameType));
     }
 
-    // 시즌 투수 리더보드
     public List<PitcherStatResponse> getPitcherLeaderboard(Integer season, String gameType, String statType, int limit) {
-        // 팀별 경기 수 = 승 + 패 (규정이닝 기준, ERA에만 적용)
+        boolean needsQualifiedIP = List.of("era", "whip", "strikeOutPer9", "winPercentage").contains(statType);
+
         Map<Long, Integer> teamGamesPlayedMap = standingRepository.findBySeason(season).stream()
                 .collect(Collectors.toMap(
                         s -> s.getTeam().getId(),
@@ -142,15 +161,14 @@ public class StatService {
         return pitcherStatRepository.findBySeasonAndGameType(season, gameType)
                 .stream()
                 .filter(s -> {
-                    if (!"era".equals(statType)) return true; // ERA 아니면 규정이닝 필터 안 함
-
+                    if (!needsQualifiedIP) return true;
                     if (s.getInningsPitched() == null) return false;
                     if (!gameType.equals("R")) {
-                        return s.getInningsPitched() >= 5.0; // 포스트시즌은 완화된 고정 기준 유지
+                        return s.getInningsPitched() >= 5.0;
                     }
                     Integer teamGamesPlayed = teamGamesPlayedMap.get(s.getTeam().getId());
                     if (teamGamesPlayed == null || teamGamesPlayed == 0) return false;
-                    return s.getInningsPitched() >= teamGamesPlayed; // 실제 MLB 규정이닝 룰
+                    return s.getInningsPitched() >= teamGamesPlayed;
                 })
                 .sorted(getPitcherLeaderboardComparator(statType))
                 .limit(limit)
@@ -158,7 +176,6 @@ public class StatService {
                 .collect(Collectors.toList());
     }
 
-    // 팀별 투수 스탯
     public List<PitcherStatResponse> getPitcherStatsByTeam(Long teamId, Integer season, String gameType) {
         return pitcherStatRepository.findByTeamIdAndSeasonAndGameType(teamId, season, gameType)
                 .stream()
@@ -168,6 +185,7 @@ public class StatService {
 
     private Comparator<PitcherStat> getPitcherLeaderboardComparator(String statType) {
         return switch (statType) {
+            case "gamesPlayed" -> Comparator.comparing((PitcherStat s) -> s.getGamesPlayed() != null ? s.getGamesPlayed() : 0).reversed();
             case "wins" -> Comparator.comparing((PitcherStat s) -> s.getWins() != null ? s.getWins() : 0).reversed();
             case "losses" -> Comparator.comparing((PitcherStat s) -> s.getLosses() != null ? s.getLosses() : 0);
             case "saves" -> Comparator.comparing((PitcherStat s) -> s.getSaves() != null ? s.getSaves() : 0).reversed();
@@ -206,11 +224,10 @@ public class StatService {
             case "opsAllowed" -> Comparator.comparing((PitcherStat s) -> s.getOpsAllowed() != null ? s.getOpsAllowed() : 99.0);
             case "babip" -> Comparator.comparing((PitcherStat s) -> s.getBabip() != null ? s.getBabip() : 99.0);
             case "strikeOutPer9" -> Comparator.comparing((PitcherStat s) -> s.getStrikeOutPer9() != null ? s.getStrikeOutPer9() : 0.0).reversed();
-            case "walkPer9" -> Comparator.comparing((PitcherStat s) -> s.getWalkPer9() != null ? s.getWalkPer9() : 99.0);
+            case "walkPer9" -> Comparator.comparing((PitcherStat s) -> s.getWalkPer9() != null ? s.getWalkPer9() : 0.0).reversed();
             case "hitsPer9" -> Comparator.comparing((PitcherStat s) -> s.getHitsPer9() != null ? s.getHitsPer9() : 99.0);
-            case "homeRunsPer9" -> Comparator.comparing((PitcherStat s) -> s.getHomeRunsPer9() != null ? s.getHomeRunsPer9() : 99.0);
+            case "homeRunsPer9" -> Comparator.comparing((PitcherStat s) -> s.getHomeRunsPer9() != null ? s.getHomeRunsPer9() : 0.0).reversed();
             case "runsScoredPer9" -> Comparator.comparing((PitcherStat s) -> s.getRunsScoredPer9() != null ? s.getRunsScoredPer9() : 99.0);
-            case "strikeoutWalkRatio" -> Comparator.comparing((PitcherStat s) -> s.getStrikeoutWalkRatio() != null ? s.getStrikeoutWalkRatio() : 0.0).reversed();
             default -> Comparator.comparing((PitcherStat s) -> s.getEra() != null ? s.getEra() : 99.0);
         };
     }
@@ -301,5 +318,265 @@ public class StatService {
                 .map(BatterVsPitcherResponse::from)
                 .orElseThrow(() -> ApiException.notFound(
                         "타자 vs 투수 데이터를 찾을 수 없습니다: batterId=" + batterId + ", pitcherId=" + pitcherId));
+    }
+
+    // ── 타자 vs 팀 / 투수 vs 팀 ───────────────────────────────
+
+    public List<BatterVsTeamResponse> getBatterVsTeam(Long batterId, Integer season, String gameType) {
+        List<PitchData> pitches = switch (gameType) {
+            case "R"  -> pitchDataRepository.findByBatterRegularSeason(batterId, season);
+            case "W"  -> pitchDataRepository.findByBatterWildCard(batterId, season);
+            case "D"  -> pitchDataRepository.findByBatterDivisionSeries(batterId, season);
+            case "L"  -> pitchDataRepository.findByBatterChampionshipSeries(batterId, season);
+            case "F"  -> pitchDataRepository.findByBatterWorldSeries(batterId, season);
+            case "PS" -> pitchDataRepository.findByBatterPostSeason(batterId, season);
+            default   -> pitchDataRepository.findByBatterRegularSeason(batterId, season);
+        };
+
+        Map<Long, List<PitchData>> byTeam = pitches.stream()
+                .filter(pd -> pd.getPitcher() != null && pd.getPitcher().getTeam() != null)
+                .collect(Collectors.groupingBy(pd -> pd.getPitcher().getTeam().getId()));
+
+        return byTeam.entrySet().stream()
+                .map((Map.Entry<Long, List<PitchData>> entry) -> {
+                    List<PitchData> group = entry.getValue();
+                    PitchData sample = group.get(0);
+                    var team = sample.getPitcher().getTeam();
+
+                    int totalPitches = group.size();
+                    long atBats = group.stream()
+                            .filter(pd -> pd.getEvent() != null && List.of(
+                                    "Single", "Double", "Triple", "Home Run",
+                                    "Groundout", "Flyout", "Lineout", "Pop Out", "Forceout",
+                                    "Strikeout", "Grounded Into DP", "Strikeout Double Play",
+                                    "Sac Fly", "Sac Bunt", "Field Error",
+                                    "Fielders Choice", "Fielders Choice Out", "Double Play"
+                            ).contains(pd.getEvent()))
+                            .count();
+                    long hits = group.stream()
+                            .filter(pd -> pd.getEvent() != null && List.of(
+                                    "Single", "Double", "Triple", "Home Run"
+                            ).contains(pd.getEvent()))
+                            .count();
+                    long homeRuns = group.stream()
+                            .filter(pd -> "Home Run".equals(pd.getEvent()))
+                            .count();
+                    long strikeOuts = group.stream()
+                            .filter(pd -> pd.getEvent() != null && List.of(
+                                    "Strikeout", "Strikeout Double Play"
+                            ).contains(pd.getEvent()))
+                            .count();
+                    long baseOnBalls = group.stream()
+                            .filter(pd -> "Walk".equals(pd.getEvent()))
+                            .count();
+                    Double avg = atBats > 0 ? (double) hits / atBats : null;
+
+                    return BatterVsTeamResponse.builder()
+                            .teamId(team.getId())
+                            .teamName(team.getName())
+                            .teamAbbreviation(team.getAbbreviation())
+                            .teamLogoUrl(team.getLogoUrl())
+                            .totalPitches(totalPitches)
+                            .atBats((int) atBats)
+                            .hits((int) hits)
+                            .homeRuns((int) homeRuns)
+                            .strikeOuts((int) strikeOuts)
+                            .baseOnBalls((int) baseOnBalls)
+                            .avg(avg != null ? Math.round(avg * 1000.0) / 1000.0 : null)
+                            .build();
+                })
+                .sorted(Comparator.comparing(BatterVsTeamResponse::getAtBats).reversed())
+                .collect(Collectors.toList());
+    }
+
+    public List<BatterVsTeamResponse> getPitcherVsTeam(Long pitcherId, Integer season, String gameType) {
+        List<PitchData> pitches = switch (gameType) {
+            case "R"  -> pitchDataRepository.findByPitcherRegularSeason(pitcherId, season);
+            case "W"  -> pitchDataRepository.findByPitcherWildCard(pitcherId, season);
+            case "D"  -> pitchDataRepository.findByPitcherDivisionSeries(pitcherId, season);
+            case "L"  -> pitchDataRepository.findByPitcherChampionshipSeries(pitcherId, season);
+            case "F"  -> pitchDataRepository.findByPitcherWorldSeries(pitcherId, season);
+            case "PS" -> pitchDataRepository.findByPitcherPostSeason(pitcherId, season);
+            default   -> pitchDataRepository.findByPitcherRegularSeason(pitcherId, season);
+        };
+
+        Map<Long, List<PitchData>> byTeam = pitches.stream()
+                .filter(pd -> pd.getBatter() != null && pd.getBatter().getTeam() != null)
+                .collect(Collectors.groupingBy(pd -> pd.getBatter().getTeam().getId()));
+
+        return byTeam.entrySet().stream()
+                .map((Map.Entry<Long, List<PitchData>> entry) -> {
+                    List<PitchData> group = entry.getValue();
+                    PitchData sample = group.get(0);
+                    var team = sample.getBatter().getTeam();
+
+                    int totalPitches = group.size();
+                    long atBats = group.stream()
+                            .filter(pd -> pd.getEvent() != null && List.of(
+                                    "Single", "Double", "Triple", "Home Run",
+                                    "Groundout", "Flyout", "Lineout", "Pop Out", "Forceout",
+                                    "Strikeout", "Grounded Into DP", "Strikeout Double Play",
+                                    "Sac Fly", "Sac Bunt", "Field Error",
+                                    "Fielders Choice", "Fielders Choice Out", "Double Play"
+                            ).contains(pd.getEvent()))
+                            .count();
+                    long hits = group.stream()
+                            .filter(pd -> pd.getEvent() != null && List.of(
+                                    "Single", "Double", "Triple", "Home Run"
+                            ).contains(pd.getEvent()))
+                            .count();
+                    long homeRuns = group.stream()
+                            .filter(pd -> "Home Run".equals(pd.getEvent()))
+                            .count();
+                    long strikeOuts = group.stream()
+                            .filter(pd -> pd.getEvent() != null && List.of(
+                                    "Strikeout", "Strikeout Double Play"
+                            ).contains(pd.getEvent()))
+                            .count();
+                    long baseOnBalls = group.stream()
+                            .filter(pd -> "Walk".equals(pd.getEvent()))
+                            .count();
+                    Double avg = atBats > 0 ? (double) hits / atBats : null;
+
+                    return BatterVsTeamResponse.builder()
+                            .teamId(team.getId())
+                            .teamName(team.getName())
+                            .teamAbbreviation(team.getAbbreviation())
+                            .teamLogoUrl(team.getLogoUrl())
+                            .totalPitches(totalPitches)
+                            .atBats((int) atBats)
+                            .hits((int) hits)
+                            .homeRuns((int) homeRuns)
+                            .strikeOuts((int) strikeOuts)
+                            .baseOnBalls((int) baseOnBalls)
+                            .avg(avg != null ? Math.round(avg * 1000.0) / 1000.0 : null)
+                            .build();
+                })
+                .sorted(Comparator.comparing(BatterVsTeamResponse::getAtBats).reversed())
+                .collect(Collectors.toList());
+    }
+
+    // ── 투구 존 / 구종 / RPM ───────────────────────────────────
+
+    public PitchMixResponse getPitchMix(Long pitcherId, Integer season, String gameType) {
+        List<PitchData> pitches = switch (gameType) {
+            case "R"  -> pitchDataRepository.findByPitcherRegularSeason(pitcherId, season);
+            case "W"  -> pitchDataRepository.findByPitcherWildCard(pitcherId, season);
+            case "D"  -> pitchDataRepository.findByPitcherDivisionSeries(pitcherId, season);
+            case "L"  -> pitchDataRepository.findByPitcherChampionshipSeries(pitcherId, season);
+            case "F"  -> pitchDataRepository.findByPitcherWorldSeries(pitcherId, season);
+            case "PS" -> pitchDataRepository.findByPitcherPostSeason(pitcherId, season);
+            default   -> pitchDataRepository.findByPitcherRegularSeason(pitcherId, season);
+        };
+
+        if (pitches.isEmpty()) {
+            throw ApiException.notFound(
+                    "투구 데이터를 찾을 수 없습니다: pitcherId=" + pitcherId + ", season=" + season + ", gameType=" + gameType);
+        }
+
+        int totalPitches = pitches.size();
+        PitchData sample = pitches.get(0);
+        String playerName = sample.getPitcher() != null ? sample.getPitcher().getFullName() : null;
+
+        // 집계 기준 상수
+        Set<String> whiffResults  = Set.of("Swinging Strike", "Swinging Strike (Blocked)", "Missed Bunt");
+        Set<String> strikeResults = Set.of(
+                "Called Strike", "Swinging Strike", "Swinging Strike (Blocked)",
+                "Foul", "Foul Tip", "Foul Bunt", "Missed Bunt",
+                "In play, out(s)", "In play, no out", "In play, run(s)"
+        );
+        Set<String> inPlayResults = Set.of("In play, out(s)", "In play, no out", "In play, run(s)");
+        Set<String> hitEvents     = Set.of("Single", "Double", "Triple", "Home Run");
+
+        // 구종별 집계
+        Map<String, List<PitchData>> byPitchType = pitches.stream()
+                .filter(pd -> pd.getPitchType() != null)
+                .collect(Collectors.groupingBy(PitchData::getPitchType));
+
+        List<PitchMixResponse.PitchTypeSummary> pitchTypes = byPitchType.entrySet().stream()
+                .map((Map.Entry<String, List<PitchData>> entry) -> {
+                    String type = entry.getKey();
+                    List<PitchData> group = entry.getValue();
+                    int count = group.size();
+                    double percentage = (double) count / totalPitches * 100.0;
+
+                    OptionalDouble avgVel = group.stream()
+                            .filter(pd -> pd.getVelocity() != null)
+                            .mapToDouble(PitchData::getVelocity)
+                            .average();
+                    OptionalDouble avgSpin = group.stream()
+                            .filter(pd -> pd.getSpinRate() != null)
+                            .mapToDouble(PitchData::getSpinRate)
+                            .average();
+
+                    // 헛스윙률
+                    long whiffCount = group.stream()
+                            .filter(pd -> pd.getResult() != null && whiffResults.contains(pd.getResult()))
+                            .count();
+                    double whiffRate = (double) whiffCount / count * 100.0;
+
+                    // 스트라이크%
+                    long strikeCount = group.stream()
+                            .filter(pd -> pd.getResult() != null && strikeResults.contains(pd.getResult()))
+                            .count();
+                    double strikeRate = (double) strikeCount / count * 100.0;
+
+                    // 피타율
+                    long inPlayCount = group.stream()
+                            .filter(pd -> pd.getResult() != null && inPlayResults.contains(pd.getResult()))
+                            .count();
+                    long hitCount = group.stream()
+                            .filter(pd -> pd.getEvent() != null && hitEvents.contains(pd.getEvent()))
+                            .count();
+                    Double avgBattingAvg = inPlayCount > 0
+                            ? Math.round((double) hitCount / inPlayCount * 1000.0) / 1000.0
+                            : null;
+
+                    return PitchMixResponse.PitchTypeSummary.builder()
+                            .pitchType(type)
+                            .count(count)
+                            .percentage(Math.round(percentage * 10.0) / 10.0)
+                            .avgVelocity(avgVel.isPresent() ? Math.round(avgVel.getAsDouble() * 10.0) / 10.0 : null)
+                            .avgSpinRate(avgSpin.isPresent() ? Math.round(avgSpin.getAsDouble() * 10.0) / 10.0 : null)
+                            .whiffRate(Math.round(whiffRate * 10.0) / 10.0)
+                            .strikeRate(Math.round(strikeRate * 10.0) / 10.0)
+                            .avgBattingAvg(avgBattingAvg)
+                            .build();
+                })
+                .sorted(Comparator.comparing(PitchMixResponse.PitchTypeSummary::getCount).reversed())
+                .collect(Collectors.toList());
+
+        // 투구 위치 좌표 (result 그룹 포함)
+        List<PitchMixResponse.PitchLocationPoint> locations = pitches.stream()
+                .filter(pd -> pd.getPlateX() != null && pd.getPlateZ() != null)
+                .map((PitchData pd) -> {
+                String resultGroup;
+                if (pd.getResult() == null) {
+                        resultGroup = "Unknown";
+                } else if (inPlayResults.contains(pd.getResult())) {
+                        resultGroup = "InPlay";
+                } else if (strikeResults.contains(pd.getResult())) {
+                        resultGroup = "Strike";
+                } else {
+                        resultGroup = "Ball";
+                }
+                return PitchMixResponse.PitchLocationPoint.builder()
+                        .plateX(pd.getPlateX())
+                        .plateZ(pd.getPlateZ())
+                        .pitchType(pd.getPitchType())
+                        .result(resultGroup)
+                        .build();
+                })
+                .collect(Collectors.toList());
+
+        return PitchMixResponse.builder()
+                .playerId(pitcherId)
+                .playerName(playerName)
+                .season(season)
+                .gameType(gameType)
+                .totalPitches(totalPitches)
+                .pitchTypes(pitchTypes)
+                .locations(locations)
+                .build();
     }
 }

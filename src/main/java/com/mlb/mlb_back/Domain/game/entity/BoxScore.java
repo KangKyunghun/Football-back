@@ -8,7 +8,7 @@ import lombok.*;
 
 @Entity
 @Table(name = "box_score", uniqueConstraints = {
-        @UniqueConstraint(columnNames = {"game_id", "player_id"})
+        @UniqueConstraint(columnNames = {"game_id", "player_id", "player_type"})
 })
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
@@ -98,4 +98,15 @@ public class BoxScore extends BaseEntity {
 
     @Column(name = "is_save")
     private Boolean isSave;      // 세이브 여부
+
+    /**
+     * 승/패/홀드/세이브 백필용.
+     * decisions API + pitching 통계에서 파악한 값을 기존 행에 덮어씌울 때 사용.
+     */
+    public void updateDecision(Boolean isWin, Boolean isLoss, Boolean isHold, Boolean isSave) {
+        this.isWin  = isWin;
+        this.isLoss = isLoss;
+        this.isHold = isHold;
+        this.isSave = isSave;
+    }
 }
