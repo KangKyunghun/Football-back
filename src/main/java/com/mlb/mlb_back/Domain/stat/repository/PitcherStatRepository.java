@@ -31,4 +31,12 @@ public interface PitcherStatRepository extends JpaRepository<PitcherStat, Long> 
     List<PitcherStat> findByTeamIdAndSeason(Long teamId, Integer season);
 
     List<PitcherStat> findByTeamIdAndSeasonAndGameType(Long teamId, Integer season, String gameType);  // 추가
+
+    List<PitcherStat> findByPlayerIdAndGameTypeIn(Long playerId, List<String> gameTypes);
+
+    List<PitcherStat> findByPlayerIdAndSeasonAndGameTypeIn(Long playerId, Integer season, List<String> gameTypes);
+
+    List<PitcherStat> findBySeasonAndGameTypeIn(Integer season, List<String> gameTypes);
+
+    List<PitcherStat> findByTeamIdAndSeasonAndGameTypeIn(Long teamId, Integer season, List<String> gameTypes);
 }

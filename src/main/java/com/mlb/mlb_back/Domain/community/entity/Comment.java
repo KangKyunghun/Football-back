@@ -32,18 +32,20 @@ public class Comment extends BaseEntity {
     @Column(nullable = false, columnDefinition = "TEXT")
     private String content;
 
+    @Builder.Default
     @Column(name = "like_count")
     private Integer likeCount = 0;
+
+    /** 대댓글이 달린 댓글을 지울 때 행을 남겨두기 위한 soft delete 플래그 */
+    @Builder.Default
+    @Column(name = "deleted", nullable = false, columnDefinition = "boolean default false")
+    private boolean deleted = false;
 
     public void update(String content) {
         this.content = content;
     }
 
-    public void incrementLike() {
-        this.likeCount++;
-    }
-
-    public void decrementLike() {
-        if (this.likeCount > 0) this.likeCount--;
+    public void softDelete() {
+        this.deleted = true;
     }
 }

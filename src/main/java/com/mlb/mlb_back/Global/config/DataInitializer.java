@@ -49,6 +49,14 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.Objects;
 
+import io.netty.channel.ChannelOption;
+import reactor.netty.http.client.HttpClient;
+import reactor.netty.resources.ConnectionProvider;
+import org.springframework.http.client.reactive.ReactorClientHttpConnector;
+import org.springframework.scheduling.annotation.Async;
+
+import java.time.Duration;
+
 @Slf4j
 @Component
 @RequiredArgsConstructor
@@ -78,33 +86,51 @@ public class DataInitializer implements ApplicationRunner {
     private final BatterVsPitcherRepository batterVsPitcherRepository;
     private final PlayerMonthlyStatRepository playerMonthlyStatRepository;
 
-    private final WebClient webClient = WebClient.builder()
-        .baseUrl("https://statsapi.mlb.com/api/v1")
-        .exchangeStrategies(
-                ExchangeStrategies.builder()
-                        .codecs(configurer ->
-                                configurer.defaultCodecs()
-                                        .maxInMemorySize(16 * 1024 * 1024)
-                        )
-                        .build()
-        )
-        .build();
+    private static final int POOL_MAX_CONNECTIONS = 50;
+    private static final int POOL_PENDING_MAX = 200;
+    private static final Duration POOL_ACQUIRE_TIMEOUT = Duration.ofSeconds(30);
 
-    // v1.1 feed/live 등 baseUrl(/api/v1) 밖의 절대 URL 호출용 (decisions 정보 조회)
+    // 공용 ConnectionProvider 빌더 (webClient / absoluteWebClient 공유)
+    private static ConnectionProvider buildConnectionProvider(String name) {
+        return ConnectionProvider.builder(name)
+                .maxConnections(POOL_MAX_CONNECTIONS)
+                .pendingAcquireMaxCount(POOL_PENDING_MAX)
+                .pendingAcquireTimeout(POOL_ACQUIRE_TIMEOUT)
+                .maxIdleTime(Duration.ofSeconds(20))
+                .maxLifeTime(Duration.ofSeconds(60))
+                .evictInBackground(Duration.ofSeconds(30))
+                .build();
+    }
+    
+    private static ExchangeStrategies largeBufferStrategies() {
+        return ExchangeStrategies.builder()
+                .codecs(c -> c.defaultCodecs().maxInMemorySize(16 * 1024 * 1024))
+                .build();
+    }
+    
+    // ── 필드 선언 ──────────────────────────────────────────────────────────
+    private final WebClient webClient = WebClient.builder()
+            .baseUrl("https://statsapi.mlb.com/api/v1")
+            .clientConnector(new ReactorClientHttpConnector(
+                    HttpClient.create(buildConnectionProvider("mlb-api"))
+                            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10_000)
+                            .responseTimeout(Duration.ofSeconds(30))
+            ))
+            .exchangeStrategies(largeBufferStrategies())
+            .build();
+    
     private final WebClient absoluteWebClient = WebClient.builder()
-        .exchangeStrategies(
-                ExchangeStrategies.builder()
-                        .codecs(configurer ->
-                                configurer.defaultCodecs()
-                                        .maxInMemorySize(16 * 1024 * 1024)
-                        )
-                        .build()
-        )
-        .build();
+            .clientConnector(new ReactorClientHttpConnector(
+                    HttpClient.create(buildConnectionProvider("mlb-api-abs"))
+                            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10_000)
+                            .responseTimeout(Duration.ofSeconds(30))
+            ))
+            .exchangeStrategies(largeBufferStrategies())
+            .build();
 
     private static final int CURRENT_SEASON = 2026;
     
-    private static final List<String> ACTIVE_GAME_TYPES = List.of("R"); // 포스트시즌 시작하면 여기에 "W","D","L","F" 추가
+    private static final List<String> ACTIVE_GAME_TYPES = List.of("W", "D", "L", "F"); // 포스트시즌 시작하면 여기에 "W","D","L","F" 추가
 
     @Override
     public void run(ApplicationArguments args) {
@@ -112,6 +138,12 @@ public class DataInitializer implements ApplicationRunner {
         initTeams();
         initPlayers();
         log.info("===== 팀/선수 초기화 완료 — 경기/순위/스탯 동기화는 스케줄러가 담당 =====");
+        // self().backfillPitcherHomeRunsAndRuns(2024);
+        // log.info("2024 시즌 투수 피홈런/실점 백필 완료");
+        // self().backfillPitcherHomeRunsAndRuns(2025);
+        // log.info("2025 시즌 투수 피홈런/실점 백필 완료");
+        // self().backfillPitcherHomeRunsAndRuns(2026);
+        // log.info("2026 시즌 투수 피홈런/실점 백필 완료");
         // self().backfillDecisions(CURRENT_SEASON);
         // log.info("투수 승/패/홀드/세이브 기록 백필 완료");
         // self().backfillTwoWayPlayerPitching(CURRENT_SEASON);
@@ -1014,6 +1046,10 @@ private void initGames(int season) {
                                             );
                                 }
 
+                                // ✅ 마지막 투구에만 event 저장
+                                boolean isLastPitch = playEvents.indexOf(event) == playEvents.size() - 1;
+                                String pitchEvent = isLastPitch ? eventResult : null;
+
                                 PitchData pitchData = PitchData.builder()
                                         .game(game)
                                         .pitcher(pitcher)
@@ -1024,7 +1060,7 @@ private void initGames(int season) {
                                         .plateX(plateX)
                                         .plateZ(plateZ)
                                         .result(result)
-                                        .event(eventResult)
+                                        .event(pitchEvent)
                                         .inning(inning)
                                         .balls(balls)
                                         .strikes(strikes)
@@ -1372,6 +1408,8 @@ private void initGames(int season) {
                                             .walksAllowed(parseIntSafe(pitching.get("baseOnBalls")))
                                             .strikeOutsPitched(parseIntSafe(pitching.get("strikeOuts")))
                                             .pitchCount(parseIntSafe(pitching.get("pitchesThrown")))
+                                            .homeRunsAllowed(parseIntSafe(pitching.get("homeRuns")))
+                                            .runsAllowed(parseIntSafe(pitching.get("runs")))
                                             .isWin(winPitcherId  != null && winPitcherId.equals(playerId))
                                             .isLoss(lossPitcherId != null && lossPitcherId.equals(playerId))
                                             .isHold(isHold)
@@ -2397,7 +2435,13 @@ private void initGames(int season) {
                     log.info("{} 시즌 decisions 백필 진행 중... {}/{}", season, processed, gameIds.size());
                 }
  
-                Thread.sleep(80);
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    log.warn("백필 중단 (interrupted)");
+                    break;
+                }
  
             } catch (Exception e) {
                 log.warn("{} 시즌 경기 {} decisions 백필 실패: {}", season, gameId, e.getMessage());
@@ -2407,7 +2451,90 @@ private void initGames(int season) {
         log.info("{} 시즌 decisions 백필 완료: {}건 처리", season, processed);
     }
 
+    @Async
+    public void backfillDecisionsAsync(int season) {
+        self().backfillDecisions(season);
+    }
+
     // ======================================================
+    // 기존 box_score 투수 행에 home_runs_allowed, runs_allowed 백필
+    @Transactional
+    public void backfillPitcherHomeRunsAndRuns(int season) {
+        log.info("{} 시즌 투수 피홈런/실점 백필 시작...", season);
+
+        List<Game> games = gameRepository.findBySeasonAndGameTypeIn(
+                season, List.of("R", "W", "D", "L", "F"));
+        int updated = 0;
+
+        for (Game game : games) {
+            try {
+                Map<String, Object> response = fetchJson("/game/" + game.getId() + "/boxscore");
+                if (response == null) continue;
+
+                Map<String, Object> teams = (Map<String, Object>) response.get("teams");
+                if (teams == null) continue;
+
+                for (String side : List.of("home", "away")) {
+                    Map<String, Object> teamData = (Map<String, Object>) teams.get(side);
+                    if (teamData == null) continue;
+
+                    Map<String, Object> players = (Map<String, Object>) teamData.get("players");
+                    if (players == null) continue;
+
+                    for (Map.Entry<String, Object> entry : players.entrySet()) {
+                        try {
+                            Map<String, Object> playerData = (Map<String, Object>) entry.getValue();
+                            Map<String, Object> stats = (Map<String, Object>) playerData.get("stats");
+                            if (stats == null) continue;
+
+                            Map<String, Object> pitching = (Map<String, Object>) stats.get("pitching");
+                            if (pitching == null || pitching.isEmpty()) continue;
+
+                            Object idObj = ((Map<String, Object>) playerData.get("person")).get("id");
+                            if (idObj == null) continue;
+                            Long playerId = Long.valueOf(idObj.toString());
+
+                            Optional<BoxScore> boxScoreOpt = boxScoreRepository
+                                    .findPitcherRow(game.getId(), playerId);
+                            if (boxScoreOpt.isEmpty()) continue;
+
+                            BoxScore boxScore = boxScoreOpt.get();
+
+                            if (boxScore.getHomeRunsAllowed() == null || boxScore.getRunsAllowed() == null) {
+                                boxScore.updatePitcherStats(
+                                        parseIntSafe(pitching.get("homeRuns")),
+                                        parseIntSafe(pitching.get("runs"))
+                                );
+                                boxScoreRepository.save(boxScore);
+                                updated++;
+                            }
+                        } catch (Exception e) {
+                            log.warn("선수 백필 실패 game={}: {}", game.getId(), e.getMessage());
+                        }
+                    }
+                }
+
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();   // 인터럽트 상태 복원
+                    log.warn("{} 시즌 투수 피홈런/실점 백필 중단 (interrupted)", season);
+                    break;
+                }
+
+            } catch (Exception e) {
+                log.warn("백필 실패 game={}: {}", game.getId(), e.getMessage());
+            }
+        }
+
+        log.info("{} 시즌 투수 피홈런/실점 백필 완료: {}건", season, updated);
+    }
+    
+    @Async
+    public void backfillPitcherHomeRunsAndRunsAsync(int season) {
+        backfillPitcherHomeRunsAndRuns(season);
+    }
+
     // 투타겸업 선수 PITCHER 행 백필
     // (BATTER 행은 있는데 PITCHER 행이 누락된 경우)
     // ======================================================
@@ -2529,6 +2656,8 @@ private void initGames(int season) {
                             .walksAllowed(parseIntSafe(pitching.get("baseOnBalls")))
                             .strikeOutsPitched(parseIntSafe(pitching.get("strikeOuts")))
                             .pitchCount(parseIntSafe(pitching.get("pitchesThrown")))
+                            .homeRunsAllowed(parseIntSafe(pitching.get("homeRuns")))
+                            .runsAllowed(parseIntSafe(pitching.get("runs")))
                             .isWin(winPitcherId  != null && winPitcherId.equals(playerId))
                             .isLoss(lossPitcherId != null && lossPitcherId.equals(playerId))
                             .isHold(isHold)
@@ -2541,7 +2670,13 @@ private void initGames(int season) {
                     log.info("투타겸업 백필 완료: game={}, player={}", gameId, playerId);
                 }
 
-                Thread.sleep(80);
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    log.warn("백필 중단 (interrupted)");
+                    break;
+                }
 
             } catch (Exception e) {
                 log.warn("투타겸업 백필 실패 game={}, player={}: {}", gameId, playerId, e.getMessage());

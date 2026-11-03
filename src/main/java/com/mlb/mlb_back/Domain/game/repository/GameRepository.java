@@ -22,6 +22,10 @@ public interface GameRepository extends JpaRepository<Game, Long> {
 
     List<Game> findBySeasonAndStatusIn(Integer season, List<String> statuses);
 
+    List<Game> findBySeasonAndGameType(Integer season, String gameType);
+
+    List<Game> findBySeasonAndGameTypeIn(Integer season, List<String> gameTypes);
+
     // 특정 날짜 범위 + status로 경기 조회 (Live 경기 감지용)
     List<Game> findByStatusAndGameDateBetween(String status, Instant start, Instant end);
 }

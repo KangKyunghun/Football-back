@@ -87,6 +87,12 @@ public class BoxScore extends BaseEntity {
     @Column(name = "pitch_count")
     private Integer pitchCount;  // 투구수
 
+    @Column(name = "home_runs_allowed")
+    private Integer homeRunsAllowed;  // 피홈런
+
+    @Column(name = "runs_allowed")
+    private Integer runsAllowed;      // 실점
+
     @Column(name = "is_win")
     private Boolean isWin;       // 승리 투수 여부
 
@@ -108,5 +114,11 @@ public class BoxScore extends BaseEntity {
         this.isLoss = isLoss;
         this.isHold = isHold;
         this.isSave = isSave;
+    }
+
+    /** 피홈런/실점 백필용 */
+    public void updatePitcherStats(Integer homeRunsAllowed, Integer runsAllowed) {
+        this.homeRunsAllowed = homeRunsAllowed;
+        this.runsAllowed = runsAllowed;
     }
 }

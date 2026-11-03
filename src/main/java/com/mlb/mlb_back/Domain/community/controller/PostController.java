@@ -1,20 +1,23 @@
 package com.mlb.mlb_back.Domain.community.controller;
 
+import com.mlb.mlb_back.Domain.community.dto.LikeResponse;
 import com.mlb.mlb_back.Domain.community.dto.PostRequest;
 import com.mlb.mlb_back.Domain.community.dto.PostResponse;
+import com.mlb.mlb_back.Domain.community.dto.PostSearchCondition;
+import com.mlb.mlb_back.Domain.community.dto.PostSearchType;
 import com.mlb.mlb_back.Domain.community.service.PostService;
+import com.mlb.mlb_back.Global.exception.ApiException;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.web.PageableDefault;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
-
-import java.util.List;
 
 @RestController
 @RequestMapping("/api/posts")
@@ -35,45 +38,35 @@ public class PostController {
     public ResponseEntity<PostResponse> create(
             @AuthenticationPrincipal UserDetails userDetails,
             @Valid @RequestBody PostRequest request) {
-        return ResponseEntity.ok(postService.create(userDetails.getUsername(), request));
+        return ResponseEntity.ok(postService.create(requireEmail(userDetails), request));
     }
 
     /**
-     * 게시글 전체 목록 (페이징)
-     * GET /api/posts?page=0&size=20&sort=createdAt,desc
+     * 게시글 목록 (페이징 + 검색/필터 통합)
+     * GET /api/posts?category=FREE&keyword=야구&searchType=TITLE_CONTENT&playerId=&teamId=&page=0&size=20&sort=createdAt,desc
      */
     @GetMapping
     public ResponseEntity<Page<PostResponse>> getList(
             @AuthenticationPrincipal UserDetails userDetails,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false, defaultValue = "TITLE_CONTENT") PostSearchType searchType,
+            @RequestParam(required = false) Long playerId,
+            @RequestParam(required = false) Long teamId,
             @PageableDefault(size = 20, sort = "createdAt", direction = Sort.Direction.DESC) Pageable pageable) {
-        String email = userDetails != null ? userDetails.getUsername() : null;
-        return ResponseEntity.ok(postService.getList(email, pageable));
+        PostSearchCondition cond = new PostSearchCondition(category, keyword, searchType, playerId, teamId, null);
+        return ResponseEntity.ok(postService.search(emailOrNull(userDetails), cond, pageable));
     }
 
     /**
-     * 카테고리별 목록 (페이징)
-     * GET /api/posts/category/FREE?page=0&size=20
+     * 내가 쓴 글 (페이징)
+     * GET /api/posts/my?page=0&size=20
      */
-    @GetMapping("/category/{category}")
-    public ResponseEntity<Page<PostResponse>> getListByCategory(
+    @GetMapping("/my")
+    public ResponseEntity<Page<PostResponse>> getMyPosts(
             @AuthenticationPrincipal UserDetails userDetails,
-            @PathVariable String category,
             @PageableDefault(size = 20, sort = "createdAt", direction = Sort.Direction.DESC) Pageable pageable) {
-        String email = userDetails != null ? userDetails.getUsername() : null;
-        return ResponseEntity.ok(postService.getListByCategory(email, category, pageable));
-    }
-
-    /**
-     * 제목 검색 (페이징)
-     * GET /api/posts/search?keyword=야구&page=0&size=20
-     */
-    @GetMapping("/search")
-    public ResponseEntity<Page<PostResponse>> search(
-            @AuthenticationPrincipal UserDetails userDetails,
-            @RequestParam String keyword,
-            @PageableDefault(size = 20, sort = "createdAt", direction = Sort.Direction.DESC) Pageable pageable) {
-        String email = userDetails != null ? userDetails.getUsername() : null;
-        return ResponseEntity.ok(postService.search(email, keyword, pageable));
+        return ResponseEntity.ok(postService.getMyPosts(requireEmail(userDetails), pageable));
     }
 
     /**
@@ -84,65 +77,46 @@ public class PostController {
     public ResponseEntity<PostResponse> getDetail(
             @AuthenticationPrincipal UserDetails userDetails,
             @PathVariable Long postId) {
-        String email = userDetails != null ? userDetails.getUsername() : null;
-        return ResponseEntity.ok(postService.getDetail(email, postId));
+        return ResponseEntity.ok(postService.getDetail(emailOrNull(userDetails), postId));
     }
 
     /**
-     * 내가 쓴 글
-     * GET /api/posts/my
+     * 수정용 단순 조회 (조회수 증가 없음) — 수정 페이지 진입 전용
+     * GET /api/posts/{postId}/for-edit
      */
-    @GetMapping("/my")
-    public ResponseEntity<List<PostResponse>> getMyPosts(
-            @AuthenticationPrincipal UserDetails userDetails) {
-        return ResponseEntity.ok(postService.getMyPosts(userDetails.getUsername()));
-    }
-
-    /**
-     * 선수 관련 글
-     * GET /api/posts/player/{playerId}
-     */
-    @GetMapping("/player/{playerId}")
-    public ResponseEntity<List<PostResponse>> getPostsByPlayer(
+    @GetMapping("/{postId}/for-edit")
+    public ResponseEntity<PostResponse> getForEdit(
             @AuthenticationPrincipal UserDetails userDetails,
-            @PathVariable Long playerId) {
-        String email = userDetails != null ? userDetails.getUsername() : null;
-        return ResponseEntity.ok(postService.getPostsByPlayer(email, playerId));
-    }
-
-    /**
-     * 팀 관련 글
-     * GET /api/posts/team/{teamId}
-     */
-    @GetMapping("/team/{teamId}")
-    public ResponseEntity<List<PostResponse>> getPostsByTeam(
-            @AuthenticationPrincipal UserDetails userDetails,
-            @PathVariable Long teamId) {
-        String email = userDetails != null ? userDetails.getUsername() : null;
-        return ResponseEntity.ok(postService.getPostsByTeam(email, teamId));
+            @PathVariable Long postId) {
+        return ResponseEntity.ok(postService.getForEdit(requireEmail(userDetails), postId));
     }
 
     /**
      * 게시글 수정
      * PUT /api/posts/{postId}
+     * PIN이 설정된 글: X-Delete-Pin 헤더 필요
      */
     @PutMapping("/{postId}")
     public ResponseEntity<PostResponse> update(
             @AuthenticationPrincipal UserDetails userDetails,
             @PathVariable Long postId,
+            @RequestHeader(value = "X-Delete-Pin", required = false) String deletePin,
             @Valid @RequestBody PostRequest request) {
-        return ResponseEntity.ok(postService.update(userDetails.getUsername(), postId, request));
+        return ResponseEntity.ok(postService.update(requireEmail(userDetails), postId, deletePin, request));
     }
 
     /**
      * 게시글 삭제
      * DELETE /api/posts/{postId}
+     * PIN이 설정된 글: X-Delete-Pin 헤더에 4자리 PIN 필요
+     * PIN 없는 글: 헤더 없이 삭제 가능
      */
     @DeleteMapping("/{postId}")
     public ResponseEntity<Void> delete(
             @AuthenticationPrincipal UserDetails userDetails,
-            @PathVariable Long postId) {
-        postService.delete(userDetails.getUsername(), postId);
+            @PathVariable Long postId,
+            @RequestHeader(value = "X-Delete-Pin", required = false) String deletePin) {
+        postService.delete(requireEmail(userDetails), postId, deletePin);
         return ResponseEntity.noContent().build();
     }
 
@@ -152,12 +126,27 @@ public class PostController {
 
     /**
      * 게시글 좋아요 토글
-     * POST /api/posts/{postId}/like
+     * POST /api/posts/{postId}/like  →  { "liked": true, "likeCount": 12 }
      */
     @PostMapping("/{postId}/like")
-    public ResponseEntity<PostResponse> toggleLike(
+    public ResponseEntity<LikeResponse> toggleLike(
             @AuthenticationPrincipal UserDetails userDetails,
             @PathVariable Long postId) {
-        return ResponseEntity.ok(postService.toggleLike(userDetails.getUsername(), postId));
+        return ResponseEntity.ok(postService.toggleLike(requireEmail(userDetails), postId));
+    }
+
+    // ──────────────────────────────────────────────
+    // 내부 헬퍼
+    // ──────────────────────────────────────────────
+
+    private String emailOrNull(UserDetails userDetails) {
+        return userDetails != null ? userDetails.getUsername() : null;
+    }
+
+    private String requireEmail(UserDetails userDetails) {
+        if (userDetails == null) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "로그인이 필요합니다");
+        }
+        return userDetails.getUsername();
     }
 }

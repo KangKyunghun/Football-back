@@ -2,9 +2,12 @@ package com.mlb.mlb_back.Domain.community.controller;
 
 import com.mlb.mlb_back.Domain.community.dto.CommentRequest;
 import com.mlb.mlb_back.Domain.community.dto.CommentResponse;
+import com.mlb.mlb_back.Domain.community.dto.LikeResponse;
 import com.mlb.mlb_back.Domain.community.service.CommentService;
+import com.mlb.mlb_back.Global.exception.ApiException;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.core.userdetails.UserDetails;
@@ -33,7 +36,7 @@ public class CommentController {
             @AuthenticationPrincipal UserDetails userDetails,
             @PathVariable Long postId,
             @Valid @RequestBody CommentRequest request) {
-        return ResponseEntity.ok(commentService.create(userDetails.getUsername(), postId, request));
+        return ResponseEntity.ok(commentService.create(requireEmail(userDetails), postId, request));
     }
 
     /**
@@ -55,7 +58,7 @@ public class CommentController {
     @GetMapping("/my")
     public ResponseEntity<List<CommentResponse>> getMyComments(
             @AuthenticationPrincipal UserDetails userDetails) {
-        return ResponseEntity.ok(commentService.getMyComments(userDetails.getUsername()));
+        return ResponseEntity.ok(commentService.getMyComments(requireEmail(userDetails)));
     }
 
     /**
@@ -67,18 +70,18 @@ public class CommentController {
             @AuthenticationPrincipal UserDetails userDetails,
             @PathVariable Long commentId,
             @Valid @RequestBody CommentRequest request) {
-        return ResponseEntity.ok(commentService.update(userDetails.getUsername(), commentId, request));
+        return ResponseEntity.ok(commentService.update(requireEmail(userDetails), commentId, request));
     }
 
     /**
-     * 댓글 삭제
+     * 댓글 삭제 (대댓글이 있으면 "삭제된 댓글입니다"로 남기고, 없으면 완전 삭제)
      * DELETE /api/comments/{commentId}
      */
     @DeleteMapping("/{commentId}")
     public ResponseEntity<Void> delete(
             @AuthenticationPrincipal UserDetails userDetails,
             @PathVariable Long commentId) {
-        commentService.delete(userDetails.getUsername(), commentId);
+        commentService.delete(requireEmail(userDetails), commentId);
         return ResponseEntity.noContent().build();
     }
 
@@ -88,12 +91,20 @@ public class CommentController {
 
     /**
      * 댓글 좋아요 토글
-     * POST /api/comments/{commentId}/like
+     * POST /api/comments/{commentId}/like  →  { "liked": true, "likeCount": 3 }
      */
     @PostMapping("/{commentId}/like")
-    public ResponseEntity<CommentResponse> toggleLike(
+    public ResponseEntity<LikeResponse> toggleLike(
             @AuthenticationPrincipal UserDetails userDetails,
             @PathVariable Long commentId) {
-        return ResponseEntity.ok(commentService.toggleLike(userDetails.getUsername(), commentId));
+        return ResponseEntity.ok(commentService.toggleLike(requireEmail(userDetails), commentId));
+    }
+
+    /** 로그인이 필요한 API 에서 비로그인이면 NPE(500) 대신 401 */
+    private String requireEmail(UserDetails userDetails) {
+        if (userDetails == null) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "로그인이 필요합니다");
+        }
+        return userDetails.getUsername();
     }
 }

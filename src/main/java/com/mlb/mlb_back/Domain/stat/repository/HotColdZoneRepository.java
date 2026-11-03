@@ -19,4 +19,6 @@ public interface HotColdZoneRepository extends JpaRepository<HotColdZone, Long> 
 
     long countBySeason(Integer season);
 
+    List<HotColdZone> findByPlayerIdAndGameTypeIn(Long playerId, List<String> gameTypes);
+
 }

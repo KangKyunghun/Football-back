@@ -28,34 +28,32 @@ public class Post extends BaseEntity {
     private String content;
 
     @Column(length = 20)
-    private String category;    // FREE, ANALYSIS
+    private String category;    // FREE, ANALYSIS, PLAYER, TEAM
 
     @Column(name = "related_player_id")
-    private Long relatedPlayerId; // 선수 분석 글일 경우 선수 ID
+    private Long relatedPlayerId;
 
     @Column(name = "related_team_id")
-    private Long relatedTeamId;   // 팀 분석 글일 경우 팀 ID
+    private Long relatedTeamId;
 
+    @Builder.Default
     @Column(name = "like_count")
     private Integer likeCount = 0;
 
+    @Builder.Default
     @Column(name = "view_count")
     private Integer viewCount = 0;
 
-    public void incrementLike() {
-        this.likeCount++;
-    }
+    /** 삭제용 PIN (4자리 숫자, nullable — 기존 글 호환) */
+    @Column(name = "delete_pin", length = 4)
+    private String deletePin;
 
-    public void decrementLike() {
-        if (this.likeCount > 0) this.likeCount--;
-    }
-
-    public void incrementView() {
-        this.viewCount++;
-    }
-
-    public void update(String title, String content) {
+    public void update(String title, String content, String category,
+                       Long relatedPlayerId, Long relatedTeamId) {
         this.title = title;
         this.content = content;
+        this.category = category;
+        this.relatedPlayerId = relatedPlayerId;
+        this.relatedTeamId = relatedTeamId;
     }
 }
